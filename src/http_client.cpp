@@ -3,196 +3,27 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
-#include <cstring>
 #include <memory>
 
+#include "http_redirect.h"
 #include "vynx_http/http_parser.h"
 #include "vynx_http/logger.h"
 #include "vynx_http/tls_context.h"
 
 namespace vynx_http {
 
-// ── cookie_jar ────────────────────────────────────────────────────────
-
-void cookie_jar::set_cookie(const cookie_entry& cookie) {
-    // Replace existing cookie with the same (name, domain, path).
-    for (auto& entry : cookies_) {
-        if (entry.name == cookie.name && entry.domain == cookie.domain &&
-            entry.path == cookie.path) {
-            entry = cookie;
-            return;
-        }
-    }
-    cookies_.push_back(cookie);
-}
-
-void cookie_jar::set_cookie(std::string_view header_line, std::string_view request_domain) {
-    cookie_entry entry;
-
-    // Split on '; ' to get individual directives.
-    std::string_view remaining = header_line;
-    bool first = true;
-
-    while (!remaining.empty()) {
-        auto semi = remaining.find(';');
-        std::string_view token;
-        if (semi == std::string_view::npos) {
-            token = remaining;
-            remaining = {};
-        } else {
-            token = remaining.substr(0, semi);
-            remaining = remaining.substr(semi + 1);
-            // Skip leading whitespace.
-            while (!remaining.empty() && remaining[0] == ' ') {
-                remaining.remove_prefix(1);
-            }
-        }
-
-        // Trim whitespace.
-        while (!token.empty() && token[0] == ' ')
-            token.remove_prefix(1);
-        while (!token.empty() && token.back() == ' ')
-            token.remove_suffix(1);
-
-        if (first) {
-            // "name=value" pair.
-            auto eq = token.find('=');
-            if (eq != std::string_view::npos) {
-                entry.name = std::string(token.substr(0, eq));
-                entry.value = std::string(token.substr(eq + 1));
-            } else {
-                entry.name = std::string(token);
-            }
-            first = false;
-            continue;
-        }
-
-        // Directive (case-insensitive key).
-        auto eq = token.find('=');
-        std::string_view key = token;
-        std::string_view val;
-        if (eq != std::string_view::npos) {
-            key = token.substr(0, eq);
-            val = token.substr(eq + 1);
-        }
-
-        // Case-insensitive compare helper.
-        auto iequal = [](std::string_view a, std::string_view b) {
-            if (a.size() != b.size())
-                return false;
-            for (std::size_t i = 0; i < a.size(); ++i) {
-                if (std::tolower(static_cast<unsigned char>(a[i])) !=
-                    std::tolower(static_cast<unsigned char>(b[i]))) {
-                    return false;
-                }
-            }
-            return true;
-        };
-
-        if (iequal(key, "domain")) {
-            // Strip leading '.' if present.
-            if (!val.empty() && val[0] == '.')
-                val.remove_prefix(1);
-            entry.domain = std::string(val);
-        } else if (iequal(key, "path")) {
-            entry.path = std::string(val);
-        } else if (iequal(key, "secure")) {
-            entry.secure = true;
-        } else if (iequal(key, "expires")) {
-            // Minimal expiry parsing — store the raw string conceptually.
-            // A full implementation would parse RFC 6265 date format.
-            // For now, mark it as having an expiry and use a default epoch.
-            entry.has_expiry = true;
-            entry.expires = {};
-        }
-    }
-
-    // Default domain to request_domain if not set.
-    if (entry.domain.empty()) {
-        entry.domain = std::string(request_domain);
-    }
-    // Default path to "/" if not set.
-    if (entry.path.empty()) {
-        entry.path = "/";
-    }
-
-    set_cookie(entry);
-}
-
-std::string cookie_jar::build_cookie_header(std::string_view domain, std::string_view path) const {
-    std::string header;
-    bool first = true;
-
-    for (const auto& cookie : cookies_) {
-        // Match domain (cookie domain must be a suffix of the request domain).
-        if (!cookie.domain.empty()) {
-            // Exact match or suffix match.
-            bool match = false;
-            if (cookie.domain == domain) {
-                match = true;
-            } else if (domain.size() > cookie.domain.size()) {
-                // Check if domain ends with ".cookie.domain" or ".cookie_domain"
-                // but also handle bare "example.com" vs "sub.example.com"
-                std::string_view tail = domain.substr(domain.size() - cookie.domain.size());
-                if (tail == cookie.domain &&
-                    domain[domain.size() - cookie.domain.size() - 1] == '.') {
-                    match = true;
-                }
-            }
-            if (!match)
-                continue;
-        }
-
-        // Match path (cookie path must be a prefix of the request path).
-        if (!cookie.path.empty()) {
-            if (path.size() < cookie.path.size())
-                continue;
-            if (path.substr(0, cookie.path.size()) != cookie.path)
-                continue;
-            // Path prefix match also requires exact or '/' boundary.
-            if (path.size() > cookie.path.size() && cookie.path.back() != '/' &&
-                path[cookie.path.size()] != '/') {
-                continue;
-            }
-        }
-
-        if (!first) {
-            header.append("; ");
-        }
-        header.append(cookie.name);
-        header.push_back('=');
-        header.append(cookie.value);
-        first = false;
-    }
-
-    return header;
-}
-
-void cookie_jar::clear() {
-    cookies_.clear();
-}
-
-std::size_t cookie_jar::size() const noexcept {
-    return cookies_.size();
-}
-
 // ── http_client ───────────────────────────────────────────────────────
 
 http_client::http_client(event_loop& loop, http_client_config config) :
-    loop_(loop), config_(std::move(config)) {}
+    loop_(loop), state_(std::make_shared<state>(std::move(config))) {}
 
 http_client::~http_client() {
-    for (auto& [key, entry] : connections_) {
-        (void)key;
-        if (entry.socket.valid()) {
-            entry.socket.close();
-        }
-    }
+    state_->closed_ = true;
 }
 
 // ── URL parsing ───────────────────────────────────────────────────────
 
-result<http_client::parsed_url> http_client::parse_url(std::string_view url) const {
+result<http_client::parsed_url> http_client::state::parse_url(std::string_view url) const {
     parsed_url result_url;
 
     // Must start with "http://" or "https://".
@@ -212,18 +43,22 @@ result<http_client::parsed_url> http_client::parse_url(std::string_view url) con
         return make_error<parsed_url>(error_code::invalid_argument);
     }
 
-    // Find the end of the host[:port] section (first '/' or end of string).
-    auto path_pos = url.find('/');
+    // Fragments stay local, including on URLs received in Location.
+    url = url.substr(0, url.find('#'));
+    auto path_pos = url.find_first_of("/?");
     std::string_view host_port;
     if (path_pos == std::string_view::npos) {
         host_port = url;
         result_url.path = "/";
     } else {
         host_port = url.substr(0, path_pos);
-        result_url.path = std::string(url.substr(path_pos));
+        if (url[path_pos] == '?') {
+            result_url.path = "/";
+        }
+        result_url.path.append(url.substr(path_pos));
     }
 
-    if (host_port.empty()) {
+    if (host_port.empty() || host_port.find('@') != std::string_view::npos) {
         return make_error<parsed_url>(error_code::invalid_argument);
     }
 
@@ -246,7 +81,8 @@ result<http_client::parsed_url> http_client::parse_url(std::string_view url) con
             uint16_t port_val = 0;
             auto [ptr, ec] =
                 std::from_chars(port_str.data(), port_str.data() + port_str.size(), port_val);
-            if (ec != std::errc{} || port_val == 0) {
+            if (ec != std::errc{} || ptr != port_str.data() + port_str.size() ||
+                port_val == 0) {
                 return make_error<parsed_url>(error_code::invalid_argument);
             }
             result_url.port = port_val;
@@ -266,7 +102,8 @@ result<http_client::parsed_url> http_client::parse_url(std::string_view url) con
             uint16_t port_val = 0;
             auto [ptr, ec] =
                 std::from_chars(port_str.data(), port_str.data() + port_str.size(), port_val);
-            if (ec != std::errc{} || port_val == 0) {
+            if (ec != std::errc{} || ptr != port_str.data() + port_str.size() ||
+                port_val == 0) {
                 return make_error<parsed_url>(error_code::invalid_argument);
             }
             result_url.port = port_val;
@@ -282,7 +119,15 @@ result<http_client::parsed_url> http_client::parse_url(std::string_view url) con
 
 // ── defaults ──────────────────────────────────────────────────────────
 
-void http_client::apply_defaults(http_request& req) const {
+static std::string authority(const http_request& req) {
+    std::string value = req.host.find(':') == std::string::npos ? req.host : "[" + req.host + "]";
+    if (req.port != (req.scheme == "https" ? 443 : 80)) {
+        value += ":" + std::to_string(req.port);
+    }
+    return value;
+}
+
+void http_client::state::apply_defaults(http_request& req) const {
     // Fill in host/port from config if not set.
     if (req.host.empty() && !config_.default_host.empty()) {
         req.host = config_.default_host;
@@ -291,13 +136,11 @@ void http_client::apply_defaults(http_request& req) const {
         req.port = config_.default_port;
     }
 
-    // Host header.
+    if (req.scheme.empty()) {
+        req.scheme = req.port == 443 ? "https" : "http";
+    }
     if (!req.headers.contains("Host")) {
-        if (req.port != 80 && req.port != 443) {
-            req.headers.set("Host", req.host + ":" + std::to_string(req.port));
-        } else {
-            req.headers.set("Host", req.host);
-        }
+        req.headers.set("Host", authority(req));
     }
 
     // Connection header.
@@ -319,25 +162,21 @@ void http_client::apply_defaults(http_request& req) const {
     if (!req.headers.contains("Accept")) {
         req.headers.set("Accept", "*/*");
     }
-
-    // Attach cookies for this host.
-    std::string cookie_header = cookies_.build_cookie_header(req.host, req.uri);
-    if (!cookie_header.empty()) {
-        req.headers.set("Cookie", std::move(cookie_header));
-    }
 }
 
 // ── execute ───────────────────────────────────────────────────────────
 
 result<http_response> http_client::execute(http_request req) {
-    return do_execute(std::move(req));
+    // A redirect callback can destroy the client before the request finishes.
+    auto client = state_;
+    return client->do_execute(std::move(req));
 }
 
 result<http_response> http_client::execute(http_method method,
                                            std::string_view url,
                                            const http_headers& headers,
                                            byte_buffer body) {
-    auto parsed = parse_url(url);
+    auto parsed = state_->parse_url(url);
     if (parsed.has_error()) {
         return result<http_response>(parsed.error());
     }
@@ -351,27 +190,33 @@ result<http_response> http_client::execute(http_method method,
     req.headers = headers;
     req.body = std::move(body);
 
-    return do_execute(std::move(req));
+    return execute(std::move(req));
 }
 
 void http_client::execute_async(http_request req,
                                 std::function<void(result<http_response>)> callback) {
-    // Wrap move-only captures in a shared_ptr so the lambda passed to
-    // post() is copy-constructible (required by std::function).
+    // The loop needs a copyable task, but the request owns a move-only body.
     struct async_payload {
-        http_client* self;
+        std::weak_ptr<state> owner;
         http_request request;
         std::function<void(result<http_response>)> cb;
-        void run() { cb(self->do_execute(std::move(request))); }
+
+        result<http_response> run() {
+            auto client = owner.lock();
+            if (!client || client->closed_) {
+                return make_error<http_response>(error_code::operation_cancelled);
+            }
+            return client->do_execute(std::move(request));
+        }
     };
     auto payload =
-        std::make_shared<async_payload>(async_payload{this, std::move(req), std::move(callback)});
-    loop_.post([payload]() { payload->run(); });
+        std::make_shared<async_payload>(async_payload{state_, std::move(req), std::move(callback)});
+    loop_.post([payload]() { payload->cb(payload->run()); });
 }
 
 // ── TLS helpers ───────────────────────────────────────────────────────
 
-result<void> http_client::ensure_tls_context() {
+result<void> http_client::state::ensure_tls_context() {
     if (tls_ctx_)
         return make_result();
     auto ctx_result = ssl_ctx_wrapper::create(config_.tls);
@@ -384,7 +229,7 @@ result<void> http_client::ensure_tls_context() {
 
 // ── idle connection cleanup ───────────────────────────────────────────
 
-void http_client::cleanup_idle() {
+void http_client::state::cleanup_idle() {
     auto now = std::chrono::steady_clock::now();
     for (auto it = connections_.begin(); it != connections_.end();) {
         if (now - it->second.last_active > config_.idle_timeout) {
@@ -398,25 +243,27 @@ void http_client::cleanup_idle() {
     }
 }
 
-bool http_client::is_idle(const pool_entry& entry) const {
+bool http_client::state::is_idle(const pool_entry& entry) const {
     return std::chrono::steady_clock::now() - entry.last_active > config_.idle_timeout;
 }
 
 // ── do_execute (core request logic) ───────────────────────────────────
 
-result<http_response> http_client::do_execute(http_request req) {
+result<http_response> http_client::state::do_execute(http_request req) {
     return do_execute(std::move(req), config_.max_redirects);
 }
 
-result<http_response> http_client::do_execute(http_request req, uint32_t remaining_redirects) {
+result<http_response> http_client::state::do_execute(http_request req,
+                                                     uint32_t remaining_redirects) {
     apply_defaults(req);
 
     // Clean up idle connections before looking up the pool.
     cleanup_idle();
 
-    // Determine scheme: use req.scheme if set, otherwise infer from port.
-    std::string scheme = req.scheme.empty() ? (req.port == 443 ? "https" : "http") : req.scheme;
-
+    const auto& scheme = req.scheme;
+    if (scheme != "http" && scheme != "https") {
+        return make_error<http_response>(error_code::invalid_argument);
+    }
     bool is_tls = (scheme == "https");
 
     // Build connection pool key with scheme.
@@ -488,6 +335,13 @@ result<http_response> http_client::do_execute(http_request req, uint32_t remaini
         entry_ptr = &insert_result.first->second;
     }
 
+    // Rebuild for each hop using the connection that will carry the request.
+    auto cookie_header = cookies_.build_cookie_header(
+        req.host, req.uri, entry_ptr->is_tls && entry_ptr->tls_handshake_done);
+    if (!cookie_header.empty()) {
+        req.headers.set("Cookie", std::move(cookie_header));
+    }
+
     // Send and receive.
     auto response_result = send_and_receive(*entry_ptr, req);
     if (response_result.has_error()) {
@@ -514,126 +368,58 @@ result<http_response> http_client::do_execute(http_request req, uint32_t remaini
                 }
             }
             if (match) {
-                cookies_.set_cookie(field.value, req.host);
+                cookies_.set_cookie(field.value, req.host, req.uri);
             }
         }
     }
 
-    // Handle redirect.
-    if (response.is_redirect() && config_.follow_redirects && remaining_redirects > 0) {
+    if (!response.headers.connection_keep_alive() || !config_.keep_alive) {
+        connections_.erase(pool_key);
+    }
+
+    const auto status = response.status_code;
+    if (config_.follow_redirects && remaining_redirects > 0 &&
+        (status == 301 || status == 302 || status == 303 || status == 307 || status == 308)) {
         auto location = response.headers.get("Location");
         if (!location) {
             return make_result(std::move(response));
         }
 
-        std::string_view loc = *location;
-
-        // Determine the target URL.
         std::string target_url;
-        if (loc.substr(0, 7) == "http://" || loc.substr(0, 8) == "https://") {
-            target_url = std::string(loc);
-        } else if (loc.substr(0, 1) == "/") {
-            // Relative redirect — same host:port with same scheme.
-            target_url = scheme + "://" + req.host;
-            if (req.port != 80 && req.port != 443) {
-                target_url += ":" + std::to_string(req.port);
-            }
-            target_url += std::string(loc);
+        if (location->starts_with("http://") || location->starts_with("https://")) {
+            target_url = *location;
+        } else if (location->starts_with("//")) {
+            target_url = scheme + ":";
+            target_url += *location;
+        } else if (location->starts_with('/')) {
+            target_url = scheme + "://" + authority(req);
+            target_url += *location;
         } else {
-            // Unknown format — return the redirect response as-is.
             return make_result(std::move(response));
         }
 
-        // Invoke callback.
+        auto parsed = parse_url(target_url);
+        if (parsed.has_error()) {
+            return result<http_response>(parsed.error());
+        }
+
+        http_request next;
+        next.uri = std::move(parsed.value().path);
+        next.host = std::move(parsed.value().host);
+        next.scheme = std::move(parsed.value().scheme);
+        next.port = parsed.value().port;
+        std::string from_url;
         if (redirect_cb_) {
-            std::string from_url = scheme + "://" + req.host;
-            if (req.port != 80 && req.port != 443) {
-                from_url += ":" + std::to_string(req.port);
-            }
-            from_url += req.uri;
-            redirect_cb_(from_url, target_url, response.status_code);
+            from_url = scheme + "://" + authority(req) + req.uri;
+        }
+        if (!detail::prepare_redirect(std::move(req), next, status)) {
+            return make_result(std::move(response));
         }
 
-        // Parse new URL and recurse with decremented budget.
-        auto new_parsed = parse_url(target_url);
-        if (new_parsed.has_error()) {
-            return result<http_response>(new_parsed.error());
+        if (redirect_cb_) {
+            redirect_cb_(from_url, target_url, status);
         }
-
-        http_request redirect_req;
-        redirect_req.method = (response.status_code == 307 || response.status_code == 308)
-                                  ? req.method
-                                  : http_method::get;
-        redirect_req.uri = std::move(new_parsed.value().path);
-        redirect_req.host = std::move(new_parsed.value().host);
-        redirect_req.scheme = std::move(new_parsed.value().scheme);
-        redirect_req.port = new_parsed.value().port;
-        // Redirect requests typically drop the body.
-        redirect_req.body = byte_buffer();
-
-        // Determine if cross-origin redirect.
-        bool is_cross_origin = (redirect_req.host != req.host);
-
-        // Copy original headers except Host, Content-Length, Cookie — they will be re-applied.
-        for (const auto& field : req.headers.fields()) {
-            // Skip Host, Content-Length, Cookie — they will be re-applied.
-            bool skip = false;
-            static constexpr const char* host_hdr = "Host";
-            static constexpr const char* cl_hdr = "Content-Length";
-            static constexpr const char* cookie_hdr = "Cookie";
-            for (const char* skip_name : {host_hdr, cl_hdr, cookie_hdr}) {
-                if (field.name.size() == std::strlen(skip_name)) {
-                    bool match = true;
-                    for (std::size_t i = 0; i < field.name.size(); ++i) {
-                        if (std::tolower(static_cast<unsigned char>(field.name[i])) !=
-                            std::tolower(static_cast<unsigned char>(skip_name[i]))) {
-                            match = false;
-                            break;
-                        }
-                    }
-                    if (match) {
-                        skip = true;
-                        break;
-                    }
-                }
-            }
-
-            // Skip auth headers on cross-origin redirects.
-            if (is_cross_origin) {
-                static constexpr const char* auth_hdr = "Authorization";
-                static constexpr const char* proxy_auth_hdr = "Proxy-Authorization";
-                for (const char* auth_name : {auth_hdr, proxy_auth_hdr}) {
-                    if (field.name.size() == std::strlen(auth_name)) {
-                        bool auth_match = true;
-                        for (std::size_t i = 0; i < field.name.size(); ++i) {
-                            if (std::tolower(static_cast<unsigned char>(field.name[i])) !=
-                                std::tolower(static_cast<unsigned char>(auth_name[i]))) {
-                                auth_match = false;
-                                break;
-                            }
-                        }
-                        if (auth_match) {
-                            skip = true;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if (!skip) {
-                redirect_req.headers.add(field.name, field.value);
-            }
-        }
-
-        // Decrement remaining redirects.
-        remaining_redirects--;
-
-        return do_execute(std::move(redirect_req), remaining_redirects);
-    }
-
-    // If server said Connection: close, remove from pool.
-    if (!response.headers.connection_keep_alive()) {
-        connections_.erase(pool_key);
+        return do_execute(std::move(next), remaining_redirects - 1);
     }
 
     return make_result(std::move(response));
@@ -641,7 +427,8 @@ result<http_response> http_client::do_execute(http_request req, uint32_t remaini
 
 // ── send_and_receive ──────────────────────────────────────────────────
 
-result<http_response> http_client::send_and_receive(pool_entry& entry, const http_request& req) {
+result<http_response> http_client::state::send_and_receive(pool_entry& entry,
+                                                           const http_request& req) {
     auto send_status = send_request(entry, req);
     if (send_status.has_error()) {
         return result<http_response>(send_status.error());
@@ -652,7 +439,7 @@ result<http_response> http_client::send_and_receive(pool_entry& entry, const htt
 
 // ── send_request ──────────────────────────────────────────────────────
 
-result<void> http_client::send_request(pool_entry& entry, const http_request& req) {
+result<void> http_client::state::send_request(pool_entry& entry, const http_request& req) {
     byte_buffer serialized = req.serialize();
 
     std::size_t total_sent = 0;
@@ -683,7 +470,7 @@ result<void> http_client::send_request(pool_entry& entry, const http_request& re
 
 // ── receive_response ──────────────────────────────────────────────────
 
-result<http_response> http_client::receive_response(pool_entry& entry) {
+result<http_response> http_client::state::receive_response(pool_entry& entry) {
     http_parser parser;
     constexpr std::size_t recv_buf_size = 8192;
     byte_buffer recv_buf(recv_buf_size);
@@ -785,7 +572,7 @@ result<http_response> http_client::options(std::string_view url, const http_head
 }
 
 void http_client::on_redirect(redirect_callback cb) {
-    redirect_cb_ = std::move(cb);
+    state_->redirect_cb_ = std::move(cb);
 }
 
 }  // namespace vynx_http

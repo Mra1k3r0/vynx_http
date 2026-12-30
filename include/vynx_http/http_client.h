@@ -1,11 +1,14 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "dns_resolver.h"
@@ -43,22 +46,27 @@ struct cookie_entry {
     bool secure = false;
     std::chrono::system_clock::time_point expires{};
     bool has_expiry = false;
+    bool host_only = false;  ///< True for a Set-Cookie without Domain.
 };
 
 /// Simple cookie jar: stores and sends cookies per domain.
 class cookie_jar {
    public:
     void set_cookie(const cookie_entry& cookie);
-    void set_cookie(std::string_view header_line, std::string_view request_domain);
+    void set_cookie(std::string_view header_line,
+                    std::string_view request_domain,
+                    std::string_view request_path = "/");
 
-    /// Build the `Cookie` header value for `domain`.
+    /// Include Secure cookies only when the transport is encrypted.
     [[nodiscard]] std::string build_cookie_header(std::string_view domain,
-                                                  std::string_view path = "/") const;
+                                                  std::string_view path = "/",
+                                                  bool is_secure = false) const;
 
     void clear();
     [[nodiscard]] std::size_t size() const noexcept;
 
    private:
+    void store(cookie_entry entry);
     std::vector<cookie_entry> cookies_;
 };
 
@@ -70,6 +78,7 @@ using redirect_callback =
 ///
 /// Supports: GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS, TRACE, CONNECT.
 /// Features: keep-alive, redirects, cookies, chunked and content-length bodies.
+/// Use and destroy the client on its event loop thread. The loop must outlive the client.
 class http_client {
    public:
     explicit http_client(event_loop& loop, http_client_config config = {});
@@ -87,7 +96,10 @@ class http_client {
                                   const http_headers& headers = {},
                                   byte_buffer body = byte_buffer());
 
-    /// Execute asynchronously (invokes `callback` on completion).
+    /// Queue a blocking request on the event loop. Dispatch invokes `callback` once
+    /// on the loop thread, with operation_cancelled if the client was destroyed
+    /// before dispatch. Requests already running finish normally. Destroying the
+    /// loop discards undispatched requests without invoking their callbacks.
     void execute_async(http_request req, std::function<void(result<http_response>)> callback);
 
     // ── Convenience methods ──────────────────────────────────────────
@@ -116,14 +128,14 @@ class http_client {
     result<http_response> options(std::string_view url, const http_headers& headers = {});
 
     /// Access the cookie jar (for manual inspection / clearing).
-    [[nodiscard]] cookie_jar& cookies() noexcept { return cookies_; }
-    [[nodiscard]] const cookie_jar& cookies() const noexcept { return cookies_; }
+    [[nodiscard]] cookie_jar& cookies() noexcept { return state_->cookies_; }
+    [[nodiscard]] const cookie_jar& cookies() const noexcept { return state_->cookies_; }
 
     /// Set a callback invoked on each redirect.
     void on_redirect(redirect_callback cb);
 
     /// Access config (for runtime tuning).
-    [[nodiscard]] http_client_config& config() noexcept { return config_; }
+    [[nodiscard]] http_client_config& config() noexcept { return state_->config_; }
 
    private:
     struct parsed_url {
@@ -144,30 +156,38 @@ class http_client {
         std::chrono::steady_clock::time_point last_active;
     };
 
-    [[nodiscard]] result<parsed_url> parse_url(std::string_view url) const;
+    struct state {
+        explicit state(http_client_config config) : config_(std::move(config)) {}
 
-    result<http_response> do_execute(http_request req);
-    result<http_response> do_execute(http_request req, uint32_t remaining_redirects);
+        [[nodiscard]] result<parsed_url> parse_url(std::string_view url) const;
 
-    result<http_response> send_and_receive(pool_entry& entry, const http_request& req);
+        result<http_response> do_execute(http_request req);
+        result<http_response> do_execute(http_request req, uint32_t remaining_redirects);
 
-    result<void> send_request(pool_entry& entry, const http_request& req);
+        result<http_response> send_and_receive(pool_entry& entry, const http_request& req);
 
-    result<http_response> receive_response(pool_entry& entry);
+        result<void> send_request(pool_entry& entry, const http_request& req);
 
-    void apply_defaults(http_request& req) const;
+        result<http_response> receive_response(pool_entry& entry);
 
-    void cleanup_idle();
-    [[nodiscard]] bool is_idle(const pool_entry& entry) const;
-    result<void> ensure_tls_context();
+        void apply_defaults(http_request& req) const;
+
+        void cleanup_idle();
+        [[nodiscard]] bool is_idle(const pool_entry& entry) const;
+        result<void> ensure_tls_context();
+
+        http_client_config config_;
+        cookie_jar cookies_;
+        redirect_callback redirect_cb_;
+        std::unique_ptr<ssl_ctx_wrapper> tls_ctx_;  ///< Lazily created on first HTTPS request.
+        std::unordered_map<std::string, pool_entry> connections_;  ///< Keyed by scheme://host:port.
+
+        // A redirect callback may destroy the client and dispatch more work reentrantly.
+        std::atomic_bool closed_{false};
+    };
 
     event_loop& loop_;
-    http_client_config config_;
-    cookie_jar cookies_;
-    redirect_callback redirect_cb_;
-    std::unordered_map<std::string, pool_entry>
-        connections_;                           ///< Keep-alive pool keyed by scheme://host:port.
-    std::unique_ptr<ssl_ctx_wrapper> tls_ctx_;  ///< Lazily created on first HTTPS request.
+    std::shared_ptr<state> state_;
 };
 
 }  // namespace vynx_http

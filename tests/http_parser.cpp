@@ -2,6 +2,7 @@
 #include <vynx_http/http_client.h>
 #include <vynx_http/http_parser.h>
 
+#include <chrono>
 #include <string>
 
 using namespace vynx_http;
@@ -35,6 +36,16 @@ TEST(HttpParserTest, SimpleGetResponse) {
     EXPECT_EQ(resp.status_code, 200);
     EXPECT_EQ(resp.reason, "OK");
     EXPECT_TRUE(resp.is_success());
+}
+
+TEST(HttpParserTest, UnauthorizedResponsePreservesChallenge) {
+    auto result = parse_response(make_span("HTTP/1.1 401 Unauthorized\r\n"
+                                           "WWW-Authenticate: Bearer\r\n"
+                                           "Content-Length: 0\r\n\r\n"));
+    ASSERT_TRUE(result.ok());
+    EXPECT_FALSE(result.value().is_success());
+    EXPECT_EQ(result.value().status(), http_status::unauthorized);
+    EXPECT_EQ(result.value().headers.get("WWW-Authenticate"), "Bearer");
 }
 
 TEST(HttpParserTest, StatusLineWithoutReason) {
@@ -522,8 +533,10 @@ TEST(CookieJarTest, SetCookieFromString) {
     jar.set_cookie("session=abc123; Domain=example.com; Path=/; Secure", "example.com");
     EXPECT_EQ(jar.size(), 1u);
 
-    auto header = jar.build_cookie_header("example.com");
-    EXPECT_EQ(header, "session=abc123");
+    EXPECT_TRUE(jar.build_cookie_header("example.com").empty());
+    EXPECT_EQ(jar.build_cookie_header("example.com", "/", true), "session=abc123");
+    jar.set_cookie("ordinary=1", "example.com");
+    EXPECT_EQ(jar.build_cookie_header("example.com", "/", false), "ordinary=1");
 }
 
 TEST(CookieJarTest, SetCookieDefaultsDomain) {
@@ -533,6 +546,75 @@ TEST(CookieJarTest, SetCookieDefaultsDomain) {
 
     auto header = jar.build_cookie_header("myhost.com");
     EXPECT_EQ(header, "token=xyz");
+    EXPECT_TRUE(jar.build_cookie_header("sub.myhost.com").empty());
+    EXPECT_EQ(jar.build_cookie_header("MYHOST.COM"), "token=xyz");
+}
+
+TEST(CookieJarTest, DomainMustMatchSourceAndDestination) {
+    cookie_jar jar;
+    jar.set_cookie("a=1; Domain=.EXAMPLE.com", "api.Example.com");
+    jar.set_cookie("b=2; Domain=example.com", "notexample.com");
+    jar.set_cookie("c=3; Domain=other.com", "example.com");
+    jar.set_cookie("d=4; Domain=com", "example.com");
+    jar.set_cookie("e=5; Domain=0.0.1", "127.0.0.1");
+    EXPECT_EQ(jar.size(), 1u);
+    EXPECT_EQ(jar.build_cookie_header("Example.com"), "a=1");
+    EXPECT_EQ(jar.build_cookie_header("www.example.com"), "a=1");
+    EXPECT_TRUE(jar.build_cookie_header("notexample.com").empty());
+    EXPECT_TRUE(jar.build_cookie_header("other.com").empty());
+}
+
+TEST(CookieJarTest, DefaultPathUsesRequestDirectoryAndIgnoresQuery) {
+    cookie_jar jar;
+    jar.set_cookie("a=1", "example.com", "/api/login?next=/other/path");
+    jar.set_cookie("b=2; Path=relative", "example.com", "/api/");
+    EXPECT_EQ(jar.build_cookie_header("example.com", "/api?query"), "a=1; b=2");
+    EXPECT_EQ(jar.build_cookie_header("example.com", "/api/users"), "a=1; b=2");
+    EXPECT_TRUE(jar.build_cookie_header("example.com", "/apix").empty());
+    EXPECT_TRUE(jar.build_cookie_header("example.com", "/?next=/api").empty());
+}
+
+TEST(CookieJarTest, MaxAgeOverridesExpiresInEitherOrder) {
+    cookie_jar jar;
+    jar.set_cookie("a=1; Max-Age=3600; Expires=Thu, 01 Jan 1970 00:00:00 GMT", "example.com");
+    jar.set_cookie("b=2; Expires=Thu, 01 Jan 1970 00:00:00 GMT; max-age = 3600", "example.com");
+    EXPECT_EQ(jar.build_cookie_header("example.com"), "a=1; b=2");
+    jar.set_cookie("a=; Max-Age=0; Expires=Fri, 31 Dec 9999 23:59:59 GMT", "example.com");
+    jar.set_cookie("b=; Expires=Fri, 31 Dec 9999 23:59:59 GMT; Max-Age=-1", "example.com");
+    EXPECT_EQ(jar.size(), 0u);
+}
+
+TEST(CookieJarTest, ExpiresDeletesOnlyMatchingCookie) {
+    cookie_jar jar;
+    jar.set_cookie("id=first; Path=/api", "example.com");
+    jar.set_cookie("id=second; Expires=Fri, 31 Dec 9999 23:59:59 GMT", "example.com");
+    jar.set_cookie("id=; Path=/api; Expires=Thu, 01 Jan 1970 00:00:00 GMT", "EXAMPLE.COM");
+    EXPECT_EQ(jar.size(), 1u);
+    EXPECT_EQ(jar.build_cookie_header("example.com", "/api"), "id=second");
+    jar.set_cookie("id=; Expires=Sunday, 06-Nov-94 08:49:37 GMT", "example.com");
+    EXPECT_EQ(jar.size(), 0u);
+}
+
+TEST(CookieJarTest, InvalidExpiryIsIgnoredAndLargeAgesAreBounded) {
+    cookie_jar jar;
+    jar.set_cookie("a=1; Max-Age=1s; Expires=Thu, 01 Jan 1970 00:00:00 GMT", "example.com");
+    jar.set_cookie("b=2; Max-Age=0x; Expires=Thu, 31 Feb 1970 00:00:00 GMT", "example.com");
+    jar.set_cookie("c=3; Max-Age=999999999999999999999", "example.com");
+    jar.set_cookie("d=4; Max-Age=-999999999999999999999", "example.com");
+    EXPECT_EQ(jar.build_cookie_header("example.com"), "b=2; c=3");
+}
+
+TEST(CookieJarTest, ExpiredManualEntryRemovesCookie) {
+    cookie_jar jar;
+    cookie_entry entry{"id", "1", "example.com", "/", true};
+    jar.set_cookie(entry);
+    EXPECT_TRUE(jar.build_cookie_header("example.com").empty());
+    EXPECT_EQ(jar.build_cookie_header("example.com", "/", true), "id=1");
+    entry.has_expiry = true;
+    entry.expires = std::chrono::system_clock::now() - std::chrono::seconds{1};
+    jar.set_cookie(entry);
+    EXPECT_EQ(jar.size(), 0u);
+    EXPECT_TRUE(jar.build_cookie_header("example.com", "/", true).empty());
 }
 
 TEST(CookieJarTest, Clear) {
