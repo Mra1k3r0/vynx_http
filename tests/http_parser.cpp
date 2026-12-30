@@ -37,6 +37,16 @@ TEST(HttpParserTest, SimpleGetResponse) {
     EXPECT_TRUE(resp.is_success());
 }
 
+TEST(HttpParserTest, UnauthorizedResponsePreservesChallenge) {
+    auto result = parse_response(make_span("HTTP/1.1 401 Unauthorized\r\n"
+                                           "WWW-Authenticate: Bearer\r\n"
+                                           "Content-Length: 0\r\n\r\n"));
+    ASSERT_TRUE(result.ok());
+    EXPECT_FALSE(result.value().is_success());
+    EXPECT_EQ(result.value().status(), http_status::unauthorized);
+    EXPECT_EQ(result.value().headers.get("WWW-Authenticate"), "Bearer");
+}
+
 TEST(HttpParserTest, StatusLineWithoutReason) {
     const char* raw =
         "HTTP/1.1 204\r\n"
