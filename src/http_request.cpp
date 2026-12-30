@@ -1,6 +1,7 @@
 #include "vynx_http/http_request.h"
 
 #include <string>
+#include <string_view>
 
 namespace vynx_http {
 
@@ -20,26 +21,19 @@ byte_buffer http_request::serialize() const {
     }
 
     byte_buffer buf;
+    const auto write_text = [&buf](std::string_view text) {
+        buf.write(reinterpret_cast<const std::byte*>(text.data()), text.size());
+    };
 
-    // Request line.
-    std::string line = request_line();
-    buf.write(reinterpret_cast<const std::byte*>(line.data()), line.size());
-
-    // Headers.
+    write_text(request_line());
     for (const auto& field : headers.fields()) {
-        std::string header_line;
-        header_line.append(field.name);
-        header_line.append(": ");
-        header_line.append(field.value);
-        header_line.append("\r\n");
-        buf.write(reinterpret_cast<const std::byte*>(header_line.data()), header_line.size());
+        write_text(field.name);
+        write_text(": ");
+        write_text(field.value);
+        write_text("\r\n");
     }
+    write_text("\r\n");
 
-    // End of headers.
-    static constexpr const char* crlf = "\r\n";
-    buf.write(reinterpret_cast<const std::byte*>(crlf), 2);
-
-    // Body.
     if (body.size() > 0) {
         buf.write(body);
     }
