@@ -43,22 +43,27 @@ struct cookie_entry {
     bool secure = false;
     std::chrono::system_clock::time_point expires{};
     bool has_expiry = false;
+    bool host_only = false;  ///< True for a Set-Cookie without Domain.
 };
 
 /// Simple cookie jar: stores and sends cookies per domain.
 class cookie_jar {
    public:
     void set_cookie(const cookie_entry& cookie);
-    void set_cookie(std::string_view header_line, std::string_view request_domain);
+    void set_cookie(std::string_view header_line,
+                    std::string_view request_domain,
+                    std::string_view request_path = "/");
 
-    /// Build the `Cookie` header value for `domain`.
+    /// Include Secure cookies only when the transport is encrypted.
     [[nodiscard]] std::string build_cookie_header(std::string_view domain,
-                                                  std::string_view path = "/") const;
+                                                  std::string_view path = "/",
+                                                  bool is_secure = false) const;
 
     void clear();
     [[nodiscard]] std::size_t size() const noexcept;
 
    private:
+    void store(cookie_entry entry);
     std::vector<cookie_entry> cookies_;
 };
 
