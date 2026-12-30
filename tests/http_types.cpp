@@ -322,6 +322,39 @@ TEST(HttpRequestTest, SerializeWithBody) {
     EXPECT_TRUE(raw.find("hello") != std::string::npos);
 }
 
+TEST(HttpRequestTest, SerializePreservesHeaderOrderAndBinaryBodyAcrossBufferGrowth) {
+    http_request req;
+    req.method = http_method::post;
+    req.uri = "/upload?id=1";
+    const std::string token(byte_buffer::default_capacity, 'x');
+    req.headers.add("X-Flag", "first");
+    req.headers.add("Authorization", "Bearer " + token);
+    req.headers.add("X-Empty", "");
+    req.headers.add("x-flag", "second");
+    req.headers.add("Content-Length", "3");
+    const std::string body("a\0b", 3);
+    req.body.write(reinterpret_cast<const std::byte*>(body.data()), body.size());
+
+    const auto buf = req.serialize();
+    const std::string raw(reinterpret_cast<const char*>(buf.data()), buf.size());
+    const std::string expected = "POST /upload?id=1 HTTP/1.1\r\n"
+                                 "X-Flag: first\r\n"
+                                 "Authorization: Bearer " + token + "\r\n"
+                                 "X-Empty: \r\n"
+                                 "x-flag: second\r\n"
+                                 "Content-Length: 3\r\n\r\n" + body;
+    EXPECT_EQ(raw, expected);
+}
+
+TEST(HttpRequestTest, SerializeRejectsLineBreaksInUri) {
+    http_request req;
+    req.headers.add("Host", "example.com");
+    req.uri = "/path\rinjected";
+    EXPECT_TRUE(req.serialize().empty());
+    req.uri = "/path\ninjected";
+    EXPECT_TRUE(req.serialize().empty());
+}
+
 // ════════════════════════════════════════════════════════════════════════
 // http_response
 // ════════════════════════════════════════════════════════════════════════
