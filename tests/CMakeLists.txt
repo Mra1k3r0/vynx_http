@@ -25,6 +25,7 @@ add_executable(vynx_http_tests
     # Phase 3: HTTP types and parser
     http_types.cpp
     http_parser.cpp
+    http_redirect.cpp
 )
 
 target_link_libraries(vynx_http_tests
@@ -36,6 +37,7 @@ target_link_libraries(vynx_http_tests
 target_include_directories(vynx_http_tests
     PRIVATE
         ${CMAKE_SOURCE_DIR}/include
+        ${CMAKE_SOURCE_DIR}/src
 )
 
 include(GoogleTest)
