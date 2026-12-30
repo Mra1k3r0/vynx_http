@@ -26,6 +26,7 @@ add_executable(vynx_http_tests
     http_types.cpp
     http_parser.cpp
     http_redirect.cpp
+    http_client_async.cpp
 )
 
 target_link_libraries(vynx_http_tests

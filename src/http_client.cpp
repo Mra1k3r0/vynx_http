@@ -15,20 +15,15 @@ namespace vynx_http {
 // ── http_client ───────────────────────────────────────────────────────
 
 http_client::http_client(event_loop& loop, http_client_config config) :
-    loop_(loop), config_(std::move(config)) {}
+    loop_(loop), state_(std::make_shared<state>(std::move(config))) {}
 
 http_client::~http_client() {
-    for (auto& [key, entry] : connections_) {
-        (void)key;
-        if (entry.socket.valid()) {
-            entry.socket.close();
-        }
-    }
+    state_->closed_ = true;
 }
 
 // ── URL parsing ───────────────────────────────────────────────────────
 
-result<http_client::parsed_url> http_client::parse_url(std::string_view url) const {
+result<http_client::parsed_url> http_client::state::parse_url(std::string_view url) const {
     parsed_url result_url;
 
     // Must start with "http://" or "https://".
@@ -132,7 +127,7 @@ static std::string authority(const http_request& req) {
     return value;
 }
 
-void http_client::apply_defaults(http_request& req) const {
+void http_client::state::apply_defaults(http_request& req) const {
     // Fill in host/port from config if not set.
     if (req.host.empty() && !config_.default_host.empty()) {
         req.host = config_.default_host;
@@ -172,14 +167,16 @@ void http_client::apply_defaults(http_request& req) const {
 // ── execute ───────────────────────────────────────────────────────────
 
 result<http_response> http_client::execute(http_request req) {
-    return do_execute(std::move(req));
+    // A redirect callback can destroy the client before the request finishes.
+    auto client = state_;
+    return client->do_execute(std::move(req));
 }
 
 result<http_response> http_client::execute(http_method method,
                                            std::string_view url,
                                            const http_headers& headers,
                                            byte_buffer body) {
-    auto parsed = parse_url(url);
+    auto parsed = state_->parse_url(url);
     if (parsed.has_error()) {
         return result<http_response>(parsed.error());
     }
@@ -193,27 +190,33 @@ result<http_response> http_client::execute(http_method method,
     req.headers = headers;
     req.body = std::move(body);
 
-    return do_execute(std::move(req));
+    return execute(std::move(req));
 }
 
 void http_client::execute_async(http_request req,
                                 std::function<void(result<http_response>)> callback) {
-    // Wrap move-only captures in a shared_ptr so the lambda passed to
-    // post() is copy-constructible (required by std::function).
+    // The loop needs a copyable task, but the request owns a move-only body.
     struct async_payload {
-        http_client* self;
+        std::weak_ptr<state> owner;
         http_request request;
         std::function<void(result<http_response>)> cb;
-        void run() { cb(self->do_execute(std::move(request))); }
+
+        result<http_response> run() {
+            auto client = owner.lock();
+            if (!client || client->closed_) {
+                return make_error<http_response>(error_code::operation_cancelled);
+            }
+            return client->do_execute(std::move(request));
+        }
     };
     auto payload =
-        std::make_shared<async_payload>(async_payload{this, std::move(req), std::move(callback)});
-    loop_.post([payload]() { payload->run(); });
+        std::make_shared<async_payload>(async_payload{state_, std::move(req), std::move(callback)});
+    loop_.post([payload]() { payload->cb(payload->run()); });
 }
 
 // ── TLS helpers ───────────────────────────────────────────────────────
 
-result<void> http_client::ensure_tls_context() {
+result<void> http_client::state::ensure_tls_context() {
     if (tls_ctx_)
         return make_result();
     auto ctx_result = ssl_ctx_wrapper::create(config_.tls);
@@ -226,7 +229,7 @@ result<void> http_client::ensure_tls_context() {
 
 // ── idle connection cleanup ───────────────────────────────────────────
 
-void http_client::cleanup_idle() {
+void http_client::state::cleanup_idle() {
     auto now = std::chrono::steady_clock::now();
     for (auto it = connections_.begin(); it != connections_.end();) {
         if (now - it->second.last_active > config_.idle_timeout) {
@@ -240,24 +243,27 @@ void http_client::cleanup_idle() {
     }
 }
 
-bool http_client::is_idle(const pool_entry& entry) const {
+bool http_client::state::is_idle(const pool_entry& entry) const {
     return std::chrono::steady_clock::now() - entry.last_active > config_.idle_timeout;
 }
 
 // ── do_execute (core request logic) ───────────────────────────────────
 
-result<http_response> http_client::do_execute(http_request req) {
+result<http_response> http_client::state::do_execute(http_request req) {
     return do_execute(std::move(req), config_.max_redirects);
 }
 
-result<http_response> http_client::do_execute(http_request req, uint32_t remaining_redirects) {
+result<http_response> http_client::state::do_execute(http_request req,
+                                                     uint32_t remaining_redirects) {
     apply_defaults(req);
 
     // Clean up idle connections before looking up the pool.
     cleanup_idle();
 
     const auto& scheme = req.scheme;
-
+    if (scheme != "http" && scheme != "https") {
+        return make_error<http_response>(error_code::invalid_argument);
+    }
     bool is_tls = (scheme == "https");
 
     // Build connection pool key with scheme.
@@ -421,7 +427,8 @@ result<http_response> http_client::do_execute(http_request req, uint32_t remaini
 
 // ── send_and_receive ──────────────────────────────────────────────────
 
-result<http_response> http_client::send_and_receive(pool_entry& entry, const http_request& req) {
+result<http_response> http_client::state::send_and_receive(pool_entry& entry,
+                                                           const http_request& req) {
     auto send_status = send_request(entry, req);
     if (send_status.has_error()) {
         return result<http_response>(send_status.error());
@@ -432,7 +439,7 @@ result<http_response> http_client::send_and_receive(pool_entry& entry, const htt
 
 // ── send_request ──────────────────────────────────────────────────────
 
-result<void> http_client::send_request(pool_entry& entry, const http_request& req) {
+result<void> http_client::state::send_request(pool_entry& entry, const http_request& req) {
     byte_buffer serialized = req.serialize();
 
     std::size_t total_sent = 0;
@@ -463,7 +470,7 @@ result<void> http_client::send_request(pool_entry& entry, const http_request& re
 
 // ── receive_response ──────────────────────────────────────────────────
 
-result<http_response> http_client::receive_response(pool_entry& entry) {
+result<http_response> http_client::state::receive_response(pool_entry& entry) {
     http_parser parser;
     constexpr std::size_t recv_buf_size = 8192;
     byte_buffer recv_buf(recv_buf_size);
@@ -565,7 +572,7 @@ result<http_response> http_client::options(std::string_view url, const http_head
 }
 
 void http_client::on_redirect(redirect_callback cb) {
-    redirect_cb_ = std::move(cb);
+    state_->redirect_cb_ = std::move(cb);
 }
 
 }  // namespace vynx_http
