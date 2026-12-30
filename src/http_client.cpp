@@ -12,170 +12,6 @@
 
 namespace vynx_http {
 
-// ── cookie_jar ────────────────────────────────────────────────────────
-
-void cookie_jar::set_cookie(const cookie_entry& cookie) {
-    // Replace existing cookie with the same (name, domain, path).
-    for (auto& entry : cookies_) {
-        if (entry.name == cookie.name && entry.domain == cookie.domain &&
-            entry.path == cookie.path) {
-            entry = cookie;
-            return;
-        }
-    }
-    cookies_.push_back(cookie);
-}
-
-void cookie_jar::set_cookie(std::string_view header_line, std::string_view request_domain) {
-    cookie_entry entry;
-
-    // Split on '; ' to get individual directives.
-    std::string_view remaining = header_line;
-    bool first = true;
-
-    while (!remaining.empty()) {
-        auto semi = remaining.find(';');
-        std::string_view token;
-        if (semi == std::string_view::npos) {
-            token = remaining;
-            remaining = {};
-        } else {
-            token = remaining.substr(0, semi);
-            remaining = remaining.substr(semi + 1);
-            // Skip leading whitespace.
-            while (!remaining.empty() && remaining[0] == ' ') {
-                remaining.remove_prefix(1);
-            }
-        }
-
-        // Trim whitespace.
-        while (!token.empty() && token[0] == ' ')
-            token.remove_prefix(1);
-        while (!token.empty() && token.back() == ' ')
-            token.remove_suffix(1);
-
-        if (first) {
-            // "name=value" pair.
-            auto eq = token.find('=');
-            if (eq != std::string_view::npos) {
-                entry.name = std::string(token.substr(0, eq));
-                entry.value = std::string(token.substr(eq + 1));
-            } else {
-                entry.name = std::string(token);
-            }
-            first = false;
-            continue;
-        }
-
-        // Directive (case-insensitive key).
-        auto eq = token.find('=');
-        std::string_view key = token;
-        std::string_view val;
-        if (eq != std::string_view::npos) {
-            key = token.substr(0, eq);
-            val = token.substr(eq + 1);
-        }
-
-        // Case-insensitive compare helper.
-        auto iequal = [](std::string_view a, std::string_view b) {
-            if (a.size() != b.size())
-                return false;
-            for (std::size_t i = 0; i < a.size(); ++i) {
-                if (std::tolower(static_cast<unsigned char>(a[i])) !=
-                    std::tolower(static_cast<unsigned char>(b[i]))) {
-                    return false;
-                }
-            }
-            return true;
-        };
-
-        if (iequal(key, "domain")) {
-            // Strip leading '.' if present.
-            if (!val.empty() && val[0] == '.')
-                val.remove_prefix(1);
-            entry.domain = std::string(val);
-        } else if (iequal(key, "path")) {
-            entry.path = std::string(val);
-        } else if (iequal(key, "secure")) {
-            entry.secure = true;
-        } else if (iequal(key, "expires")) {
-            // Minimal expiry parsing — store the raw string conceptually.
-            // A full implementation would parse RFC 6265 date format.
-            // For now, mark it as having an expiry and use a default epoch.
-            entry.has_expiry = true;
-            entry.expires = {};
-        }
-    }
-
-    // Default domain to request_domain if not set.
-    if (entry.domain.empty()) {
-        entry.domain = std::string(request_domain);
-    }
-    // Default path to "/" if not set.
-    if (entry.path.empty()) {
-        entry.path = "/";
-    }
-
-    set_cookie(entry);
-}
-
-std::string cookie_jar::build_cookie_header(std::string_view domain, std::string_view path) const {
-    std::string header;
-    bool first = true;
-
-    for (const auto& cookie : cookies_) {
-        // Match domain (cookie domain must be a suffix of the request domain).
-        if (!cookie.domain.empty()) {
-            // Exact match or suffix match.
-            bool match = false;
-            if (cookie.domain == domain) {
-                match = true;
-            } else if (domain.size() > cookie.domain.size()) {
-                // Check if domain ends with ".cookie.domain" or ".cookie_domain"
-                // but also handle bare "example.com" vs "sub.example.com"
-                std::string_view tail = domain.substr(domain.size() - cookie.domain.size());
-                if (tail == cookie.domain &&
-                    domain[domain.size() - cookie.domain.size() - 1] == '.') {
-                    match = true;
-                }
-            }
-            if (!match)
-                continue;
-        }
-
-        // Match path (cookie path must be a prefix of the request path).
-        if (!cookie.path.empty()) {
-            if (path.size() < cookie.path.size())
-                continue;
-            if (path.substr(0, cookie.path.size()) != cookie.path)
-                continue;
-            // Path prefix match also requires exact or '/' boundary.
-            if (path.size() > cookie.path.size() && cookie.path.back() != '/' &&
-                path[cookie.path.size()] != '/') {
-                continue;
-            }
-        }
-
-        if (!first) {
-            header.append("; ");
-        }
-        header.append(cookie.name);
-        header.push_back('=');
-        header.append(cookie.value);
-        first = false;
-    }
-
-    return header;
-}
-
-void cookie_jar::clear() {
-    cookies_.clear();
-}
-
-std::size_t cookie_jar::size() const noexcept {
-    return cookies_.size();
-}
-
 // ── http_client ───────────────────────────────────────────────────────
 
 http_client::http_client(event_loop& loop, http_client_config config) :
@@ -330,12 +166,6 @@ void http_client::apply_defaults(http_request& req) const {
     // Accept.
     if (!req.headers.contains("Accept")) {
         req.headers.set("Accept", "*/*");
-    }
-
-    // Attach cookies for this host.
-    std::string cookie_header = cookies_.build_cookie_header(req.host, req.uri);
-    if (!cookie_header.empty()) {
-        req.headers.set("Cookie", std::move(cookie_header));
     }
 }
 
@@ -499,6 +329,13 @@ result<http_response> http_client::do_execute(http_request req, uint32_t remaini
         entry_ptr = &insert_result.first->second;
     }
 
+    // Rebuild for each hop using the connection that will carry the request.
+    auto cookie_header = cookies_.build_cookie_header(
+        req.host, req.uri, entry_ptr->is_tls && entry_ptr->tls_handshake_done);
+    if (!cookie_header.empty()) {
+        req.headers.set("Cookie", std::move(cookie_header));
+    }
+
     // Send and receive.
     auto response_result = send_and_receive(*entry_ptr, req);
     if (response_result.has_error()) {
@@ -525,7 +362,7 @@ result<http_response> http_client::do_execute(http_request req, uint32_t remaini
                 }
             }
             if (match) {
-                cookies_.set_cookie(field.value, req.host);
+                cookies_.set_cookie(field.value, req.host, req.uri);
             }
         }
     }

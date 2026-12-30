@@ -17,6 +17,7 @@ add_library(vynx_http
     http_request.cpp
     http_response.cpp
     http_parser.cpp
+    cookie_jar.cpp
     http_client.cpp
     # TLS support
     tls_context.cpp
